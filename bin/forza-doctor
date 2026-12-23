@@ -137,6 +137,45 @@ PY
     [[ -f $check_executable && ! -L $check_executable && -x $check_executable ]]
 }
 
+# One read-only call to a Secret Service that is already running; it starts and unlocks nothing.
+secret_service() {
+    "$busctl_bin" --user --auto-start=no "$1" org.freedesktop.secrets "${@:2}" 2>/dev/null
+}
+
+# Asks only whether Xodus's "user-tokens" item exists. SearchItems returns object paths,
+# never a secret. Xodus stores it under service "Xodus Service", username "user-tokens".
+xodus_sign_in_state() {
+    local reply collection
+    local -a fields
+    reply=$(secret_service call /org/freedesktop/secrets org.freedesktop.Secret.Service \
+        SearchItems 'a{ss}' 2 service 'Xodus Service' username user-tokens) || return
+    # "aoao <n> <unlocked paths> <m> <locked paths>": a locked item exists too.
+    if [[ $reply != 'aoao 0 0' ]]; then
+        [[ $reply != 'aoao '*'"/'* ]] || printf 'present\n'
+        return
+    fi
+    # Nothing found means signed out only if the collection Xodus writes to can be searched.
+    reply=$(secret_service call /org/freedesktop/secrets org.freedesktop.Secret.Service ReadAlias s default) || return
+    read -r -a fields <<<"$reply"
+    collection=${fields[1]-}
+    collection=${collection//\"/}
+    [[ $collection == /?* ]] || return
+    reply=$(secret_service get-property "$collection" org.freedesktop.Secret.Collection Locked) || return
+    [[ $reply != 'b false' ]] || printf 'missing\n'
+}
+
+report_xodus_sign_in() {
+    local check='Xodus user sign-in'
+    case $(xodus_sign_in_state) in
+        present) report PASS "$check" 'saved tokens exist' ;;
+        # A warning: composed Finish runs doctor before the first sign-in.
+        missing)
+            report WARN "$check" "missing; the game crashes at startup without it. Run: $runtime_root/libexec/xodus-forza/xodus-cli login (SteamOS: flatpak run io.github.volcmen.ForzaXodus login)"
+            ;;
+        *) report WARN "$check" 'unknown; the Secret Service is locked, not running or could not be searched' ;;
+    esac
+}
+
 inspect_target() {
     local target=$1 state expected=''
     case "${target##*/}" in
@@ -347,6 +386,7 @@ elif has_kde_secret_service_provider || has_kde_secret_service_provider org.kde.
 else
     report FAIL 'Secret Service' 'no owner or activatable KDE provider'
 fi
+report_xodus_sign_in
 
 if service_state=$("$systemctl_bin" --user show --property=UnitFileState --value xodus-forza.service 2>/dev/null); then
     case "$service_state" in
