@@ -34,7 +34,15 @@ write_fake_commands() {
     cat >"$FAKE_BIN/busctl" <<'EOF'
 #!/usr/bin/env bash
 printf 'busctl %s\n' "$*" >> "$FAKE_LOG"
-[[ ${FORZA_FAKE_SECRET_OWNER:-0} == 1 ]]
+case "$*" in
+    *' SearchItems '*) reply=${FORZA_FAKE_ITEMS-'aoao 1 "/org/freedesktop/secrets/collection/kdewallet/1" 0'} ;;
+    *' ReadAlias '*) reply=${FORZA_FAKE_ALIAS-'o "/org/freedesktop/secrets/collection/kdewallet"'} ;;
+    *' get-property '*) reply=${FORZA_FAKE_LOCKED-'b false'} ;;
+    *) exit $((${FORZA_FAKE_SECRET_OWNER:-0} == 1 ? 0 : 1)) ;;
+esac
+# An empty reply stands for a failed call
+[[ -n $reply ]] || exit 1
+printf '%s\n' "$reply"
 EOF
     cat >"$FAKE_BIN/systemctl" <<'EOF'
 #!/usr/bin/env bash
@@ -115,6 +123,7 @@ set_up() {
     export FORZA_FAKE_TOOL_MOUNTMGR_STATE=patched FORZA_FAKE_PREFIX_MOUNTMGR_STATE=patched
     export FORZA_FAKE_DISK_KB=209715200
     export FORZA_FAKE_DF_STATUS=0
+    unset FORZA_FAKE_ITEMS FORZA_FAKE_ALIAS FORZA_FAKE_LOCKED
     write_fake_commands
     make_ready_installation
 }
@@ -134,17 +143,18 @@ test_ready_installation_reports_each_check_and_does_not_mutate() {
     run_doctor
     after=$(snapshot_root)
     assert_eq "$after" "$before"
-    assert_eq "$(printf '%s\n' "$output" | wc -l)" 8
+    assert_eq "$(printf '%s\n' "$output" | wc -l)" 9
     assert_contains "$output" 'PASS Steam AppID manifest'
     assert_contains "$output" 'PASS GE-Proton11-3-FM directory'
     assert_contains "$output" 'PASS Xodus service binary'
     assert_contains "$output" 'PASS user-supplied xgameruntime.dll.threading'
     assert_contains "$output" 'PASS Secret Service'
+    assert_contains "$output" 'PASS Xodus user sign-in'
     assert_contains "$output" 'PASS xodus-forza.service disabled state'
     assert_contains "$output" 'PASS controller and mountmgr known-build states'
     assert_contains "$output" 'PASS current free disk space'
     assert_contains "$(cat -- "$FAKE_LOG")" "df -Pk -- $TEST_ROOT/.local/share/Steam/steamapps"
-    assert_log_not_contains 'start'
+    assert_log_not_contains ' start'
     assert_log_not_contains 'enable'
     assert_log_not_contains 'stop'
     assert_log_not_contains 'reload'
@@ -351,6 +361,41 @@ test_secret_service_rejects_additional_structural_negatives() {
     tear_down
 }
 
+test_missing_sign_in_warns_with_the_login_command_and_reads_no_secret() {
+    set_up
+    export FORZA_FAKE_ITEMS='aoao 0 0'
+    run_doctor
+    assert_eq "$?" 0
+    assert_contains "$output" 'WARN Xodus user sign-in: missing'
+    assert_contains "$output" "$TEST_ROOT/.local/libexec/xodus-forza/xodus-cli login"
+    assert_contains "$(cat -- "$FAKE_LOG")" '--user --auto-start=no call org.freedesktop.secrets'
+    assert_contains "$(cat -- "$FAKE_LOG")" 'SearchItems a{ss} 2 service Xodus Service username user-tokens'
+    assert_log_not_contains 'GetSecret'
+    assert_log_not_contains 'Unlock'
+    tear_down
+}
+
+test_locked_sign_in_item_counts_as_saved() {
+    set_up
+    export FORZA_FAKE_ITEMS='aoao 0 1 "/org/freedesktop/secrets/collection/kdewallet/1"'
+    run_doctor
+    assert_contains "$output" 'PASS Xodus user sign-in'
+    tear_down
+}
+
+test_sign_in_is_unknown_when_the_secret_service_cannot_answer() {
+    local setting
+    for setting in 'ITEMS=' 'ITEMS=unexpected' 'ALIAS=' 'ALIAS=o "/"' 'LOCKED=' 'LOCKED=b true'; do
+        set_up
+        export FORZA_FAKE_ITEMS='aoao 0 0'
+        export "FORZA_FAKE_$setting"
+        run_doctor
+        assert_contains "$output" 'WARN Xodus user sign-in: unknown'
+        assert_not_contains "$output" 'xodus-cli login'
+        tear_down
+    done
+}
+
 test_service_states_accept_only_non_enabled_runnable_units() {
     local service_state
     for service_state in disabled static; do
@@ -450,6 +495,9 @@ run_test test_secret_service_rejects_wrong_sections_duplicates_and_untrusted_exe
 run_test test_secret_service_first_xdg_definition_shadows_lower_priority_provider
 run_test test_secret_service_accepts_valid_crlf_definition
 run_test test_secret_service_rejects_additional_structural_negatives
+run_test test_missing_sign_in_warns_with_the_login_command_and_reads_no_secret
+run_test test_locked_sign_in_item_counts_as_saved
+run_test test_sign_in_is_unknown_when_the_secret_service_cannot_answer
 run_test test_service_states_accept_only_non_enabled_runnable_units
 run_test test_per_target_known_build_states_reject_mixed_and_unknown
 run_test test_free_disk_space_has_pass_warn_and_fail_thresholds
